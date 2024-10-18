@@ -1,0 +1,11 @@
+[nats]
+url = "nats://localhost:4222"
+
+[pyth]
+http_addr = "https://api2.pythnet.pyth.network"
+websocket_addr = "wss://api2.pythnet.pyth.network"
+program_key = "FsJ3A3u2vn5cTVofAjvy6y5kwABJAqYWpe4975bi2epH"
+mapping_key = "AHtgzX45WTKfkPG53L6WYhGEXwQkN1BVknET3sVsLL8J"
+
+[price_update]
+max_slot_difference = 25

@@ -1,0 +1,16 @@
+# any config files
+config.yaml
+
+# MacOS config file
+.DS_Store
+
+# env files
+*.env
+
+**/target/
+**/out/
+**/lib/
+**/cache/
+**/broadcast/
+node_modules
+.idea
