@@ -1,5 +1,6 @@
 use anyhow::Result;
 use async_nats::jetstream::{self};
+use async_nats::HeaderMap;
 use clap::Parser;
 use config::Config;
 use pyth_sdk_solana::state::{load_price_account, PriceStatus, PythnetPriceAccount};
@@ -160,13 +161,26 @@ async fn fetch_price_updates(jetstream: jetstream::Context, config: &AppConfig) 
 
             let message = serde_json::to_string(&price_update)?;
 
+            // Create a unique message ID
+            let message_id = format!(
+                "{}:{}",
+                price_update.price_feed.id, price_update.price_feed.price.publish_time
+            );
+
+            // Create headers with the Nats-Msg-Id
+            let mut headers = HeaderMap::new();
+            headers.insert("Nats-Msg-Id", message_id.as_str());
+
             let jetstream_clone = jetstream.clone();
             task::spawn(async move {
                 match jetstream_clone
-                    .publish("pyth.price.updates", message.into())
+                    .publish_with_headers("pyth.price.updates", headers, message.into())
                     .await
                 {
-                    Ok(_) => debug!("Published price update to JetStream"),
+                    Ok(_) => debug!(
+                        "Published price update to JetStream with ID: {}",
+                        message_id
+                    ),
                     Err(e) => warn!("Failed to publish price update to JetStream: {}", e),
                 }
             });
