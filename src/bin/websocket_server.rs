@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use async_nats::jetstream::{self, consumer};
-use bs58;
 use clap::Parser;
 use config::Config;
 use futures::{SinkExt, StreamExt};
