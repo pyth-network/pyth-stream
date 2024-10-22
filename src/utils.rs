@@ -14,6 +14,8 @@ pub async fn setup_jetstream(nats_client: &async_nats::Client) -> Result<jetstre
         duplicate_window: Duration::from_secs(60),
         discard: stream::DiscardPolicy::New,
         max_messages_per_subject: 100,
+        allow_direct: true,
+        allow_rollup: true,
         ..Default::default()
     };
 
