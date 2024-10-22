@@ -3,3 +3,6 @@ url = "nats://localhost:4222"
 
 [websocket]
 addr = "0.0.0.0:8080"
+
+[healthcheck]
+addr = "0.0.0.0:8081"
