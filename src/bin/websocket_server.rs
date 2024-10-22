@@ -102,14 +102,21 @@ async fn main() -> Result<()> {
 }
 
 fn load_config(args: &Args) -> Result<AppConfig> {
-    let mut config = Config::builder();
+    let mut builder = Config::builder();
     if let Some(config_path) = &args.config {
-        config = config.add_source(config::File::from(config_path.clone()));
+        builder = builder.add_source(config::File::from(config_path.clone()));
     } else {
-        config = config.add_source(config::File::with_name("config.toml").required(false));
+        builder = builder.add_source(config::File::with_name("config.toml").required(false));
     }
-    config = config.add_source(config::Environment::with_prefix("PYTH"));
-    Ok(config.build()?.try_deserialize()?)
+    builder = builder.add_source(config::Environment::with_prefix("PYTH").separator("__"));
+
+    let config = builder.build()?;
+    let app_config: AppConfig = config
+        .try_deserialize()
+        .context("Failed to deserialize config")?;
+
+    debug!("Parsed config: {:?}", app_config);
+    Ok(app_config)
 }
 
 async fn handle_connection(stream: TcpStream, clients: Clients) -> Result<()> {

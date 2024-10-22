@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_nats::jetstream::{self};
 use async_nats::HeaderMap;
 use clap::Parser;
@@ -212,33 +212,30 @@ async fn fetch_price_updates(jetstream: jetstream::Context, config: &AppConfig) 
 }
 
 fn load_config(args: &Args) -> Result<AppConfig> {
-    let mut config = Config::builder();
+    let mut builder = Config::builder();
     if let Some(config_path) = args.config.as_ref() {
         info!("Loading configuration from file: {:?}", config_path);
-        config = config.add_source(config::File::from(config_path.clone()));
+        builder = builder.add_source(config::File::from(config_path.clone()));
     } else {
         info!("No config file specified, using default 'config.toml'");
-        config = config.add_source(config::File::with_name("config.toml").required(false));
+        builder = builder.add_source(config::File::with_name("config.toml").required(false));
     }
 
     // Add environment variables
     info!("Adding environment variables to configuration");
-    config = config.add_source(config::Environment::with_prefix("PYTH"));
+    builder = builder.add_source(config::Environment::with_prefix("PYTH").separator("__"));
 
     // Build the configuration
     info!("Building configuration");
-    let config: AppConfig = match config.build()?.try_deserialize() {
-        Ok(cfg) => {
-            debug!("Configuration loaded successfully: {:?}", cfg);
-            cfg
-        }
-        Err(e) => {
-            error!("Failed to deserialize configuration: {}", e);
-            return Err(anyhow::anyhow!("Configuration error: {}", e));
-        }
-    };
+    let config = builder.build()?;
 
-    Ok(config)
+    debug!("Raw config: {:?}", config);
+    let app_config: AppConfig = config
+        .try_deserialize()
+        .context("Failed to deserialize configuration")?;
+
+    debug!("Parsed config: {:?}", app_config);
+    Ok(app_config)
 }
 
 #[tokio::main]

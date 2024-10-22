@@ -2784,7 +2784,7 @@ dependencies = [
 
 [[package]]
 name = "pyth-stream"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-nats",
