@@ -1,0 +1,335 @@
+use anyhow::{Context, Result};
+use async_nats::jetstream::{self, consumer};
+use clap::Parser;
+use config::Config;
+use futures::{SinkExt, StreamExt};
+use pyth_stream::utils::setup_jetstream;
+use serde::{Deserialize, Serialize};
+use std::clone::Clone;
+use std::collections::{HashMap, HashSet};
+use std::panic;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, Mutex};
+use tokio::time::{sleep, Duration};
+use tokio_tungstenite::tungstenite::Message;
+use tracing::{debug, error, info, warn};
+use tracing_subscriber::{fmt, EnvFilter};
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type")]
+enum ClientMessage {
+    #[serde(rename = "subscribe")]
+    Subscribe { ids: Vec<String> },
+    #[serde(rename = "unsubscribe")]
+    Unsubscribe { ids: Vec<String> },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ServerResponse {
+    #[serde(rename = "type")]
+    message_type: String,
+    status: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct AppConfig {
+    nats: NatsConfig,
+    websocket: WebSocketConfig,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct NatsConfig {
+    url: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct WebSocketConfig {
+    addr: String,
+}
+
+#[derive(Parser, Debug, Deserialize)]
+#[command(author, version, about, long_about = None)]
+struct Args {
+    #[arg(short, long, env = "WEBSOCKET_SERVER_CONFIG_FILE", value_name = "FILE")]
+    config: Option<PathBuf>,
+}
+
+type Clients = Arc<Mutex<HashMap<String, (HashSet<String>, mpsc::UnboundedSender<Message>)>>>;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    fmt().with_env_filter(EnvFilter::from_default_env()).init();
+
+    info!("Starting WebSocket server");
+
+    let args = Args::parse();
+    let config: AppConfig = load_config(&args)?;
+
+    // Set panic hook to abort the process
+    panic::set_hook(Box::new(|panic_info| {
+        error!("Fatal error: {}", panic_info);
+        std::process::abort();
+    }));
+
+    let clients: Clients = Arc::new(Mutex::new(HashMap::new()));
+
+    let server = TcpListener::bind(&config.websocket.addr).await?;
+    info!("WebSocket server listening on: {}", config.websocket.addr);
+
+    let nats_config = config.nats.clone();
+    let clients_clone = clients.clone();
+    tokio::spawn(async move {
+        loop {
+            match connect_and_handle_nats(&nats_config, clients_clone.clone()).await {
+                Ok(()) => {
+                    error!("NATS connection closed unexpectedly. Reconnecting...");
+                }
+                Err(e) => {
+                    error!("Error in NATS connection: {}. Reconnecting...", e);
+                }
+            }
+            sleep(Duration::from_secs(5)).await;
+        }
+    });
+
+    while let Ok((stream, _)) = server.accept().await {
+        tokio::spawn(handle_connection(stream, clients.clone()));
+    }
+
+    Ok(())
+}
+
+fn load_config(args: &Args) -> Result<AppConfig> {
+    let mut config = Config::builder();
+    if let Some(config_path) = &args.config {
+        config = config.add_source(config::File::from(config_path.clone()));
+    } else {
+        config = config.add_source(config::File::with_name("config.toml").required(false));
+    }
+    config = config.add_source(config::Environment::with_prefix("PYTH"));
+    Ok(config.build()?.try_deserialize()?)
+}
+
+async fn handle_connection(stream: TcpStream, clients: Clients) -> Result<()> {
+    let addr = stream
+        .peer_addr()
+        .with_context(|| "Failed to get peer address")?;
+    let ws_stream = tokio_tungstenite::accept_async(stream)
+        .await
+        .with_context(|| "Failed to accept WebSocket connection")?;
+    let (mut ws_sender, mut ws_receiver) = ws_stream.split();
+
+    info!(client_addr = %addr, "New WebSocket connection established");
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    {
+        let mut clients = clients.lock().await;
+        clients.insert(addr.to_string(), (HashSet::new(), tx));
+    }
+
+    let clients_clone = clients.clone();
+    let addr_clone = addr.to_string();
+
+    // Spawn a task to forward messages from the channel to the WebSocket
+    let forward_task = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if let Err(e) = ws_sender.send(msg).await {
+                error!("WebSocket send error: {}", e);
+                break;
+            }
+        }
+    });
+
+    while let Some(msg) = ws_receiver.next().await {
+        match msg {
+            Ok(msg) => {
+                if let Message::Text(text) = msg {
+                    debug!("Received message from client {}: {}", addr, text);
+                    if let Err(e) = handle_client_message(&addr.to_string(), &text, &clients).await
+                    {
+                        error!("Error handling client message: {}", e);
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                error!("WebSocket receive error: {}", e);
+                break;
+            }
+        }
+    }
+
+    info!("WebSocket connection closed: {}", addr);
+    clients_clone.lock().await.remove(&addr_clone);
+    forward_task.abort();
+    Ok(())
+}
+
+async fn handle_client_message(addr: &str, text: &str, clients: &Clients) -> Result<()> {
+    let client_msg: ClientMessage = serde_json::from_str(text)?;
+
+    let response = match client_msg {
+        ClientMessage::Subscribe { ids, .. } => handle_subscribe(addr, ids, clients).await,
+        ClientMessage::Unsubscribe { ids } => handle_unsubscribe(addr, ids, clients).await,
+    };
+
+    let response_json = serde_json::to_string(&response)?;
+    let clients = clients.lock().await;
+    if let Some((_, sender)) = clients.get(addr) {
+        if let Err(e) = sender.send(Message::Text(response_json)) {
+            error!("Channel send error: {}", e);
+        }
+    }
+    Ok(())
+}
+
+async fn handle_subscribe(addr: &str, ids: Vec<String>, clients: &Clients) -> ServerResponse {
+    let mut clients = clients.lock().await;
+    if let Some((subscriptions, _)) = clients.get_mut(addr) {
+        for hex_id in ids {
+            subscriptions.insert(hex_id.clone());
+            debug!("Client {} subscribed to feed ID: {}", addr, hex_id);
+        }
+    } else {
+        warn!("Client {} not found in clients map", addr);
+    }
+    ServerResponse {
+        message_type: "response".to_string(),
+        status: "success".to_string(),
+    }
+}
+
+async fn handle_unsubscribe(addr: &str, ids: Vec<String>, clients: &Clients) -> ServerResponse {
+    let mut clients = clients.lock().await;
+    if let Some((subscriptions, _)) = clients.get_mut(addr) {
+        for id in ids {
+            subscriptions.remove(&id);
+        }
+    }
+    ServerResponse {
+        message_type: "response".to_string(),
+        status: "success".to_string(),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PriceUpdate {
+    #[serde(rename = "type")]
+    update_type: String,
+    price_feed: PriceFeed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PriceFeed {
+    id: String,
+    price: PriceInfo,
+    ema_price: PriceInfo,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PriceInfo {
+    price: String,
+    conf: String,
+    expo: i32,
+    publish_time: i64,
+}
+
+async fn handle_nats_messages(jetstream: jetstream::Context, clients: Clients) -> Result<()> {
+    let stream_name = "PYTH_PRICE_UPDATES";
+    let consumer_name = "websocket_server";
+
+    let consumer_config = consumer::pull::Config {
+        durable_name: Some(consumer_name.to_string()),
+        ..Default::default()
+    };
+
+    let consumer = jetstream
+        .create_consumer_on_stream(consumer_config, stream_name)
+        .await
+        .context("Failed to create NATS consumer")?;
+
+    info!(stream = %stream_name, consumer = %consumer_name, "Started handling NATS messages");
+
+    loop {
+        let mut messages = consumer
+            .messages()
+            .await
+            .context("Failed to get messages from NATS consumer")?;
+
+        while let Some(msg) = messages.next().await {
+            match msg {
+                Ok(msg) => {
+                    debug!("Received NATS message");
+                    let mut price_update: PriceUpdate = match serde_json::from_slice(&msg.payload) {
+                        Ok(update) => update,
+                        Err(e) => {
+                            warn!(error = %e, "Failed to parse price update");
+                            continue;
+                        }
+                    };
+
+                    // Convert base58 ID to hex
+                    let hex_id = match base58_to_hex(&price_update.price_feed.id) {
+                        Ok(hex) => hex,
+                        Err(e) => {
+                            warn!(error = %e, "Failed to convert base58 ID to hex");
+                            continue;
+                        }
+                    };
+                    price_update.price_feed.id = hex_id.clone();
+
+                    debug!("Parsed price update for feed ID: {}", hex_id);
+
+                    let clients = clients.lock().await;
+                    debug!("Number of connected clients: {}", clients.len());
+                    for (client_addr, (subscriptions, sender)) in clients.iter() {
+                        if subscriptions.contains(&hex_id) {
+                            debug!("Sending update to client: {}", client_addr);
+                            let update_json = serde_json::to_string(&price_update).unwrap();
+                            if let Err(e) = sender.send(Message::Text(update_json)) {
+                                warn!(client_addr = %client_addr, error = %e, "Failed to send price update to client");
+                            } else {
+                                debug!("Successfully sent update to client: {}", client_addr);
+                            }
+                        } else {
+                            debug!(
+                                "Client {} not subscribed to feed ID: {}",
+                                client_addr, hex_id
+                            );
+                        }
+                    }
+
+                    // Spawn a new task for acknowledgment
+                    tokio::spawn(async move {
+                        if let Err(e) = msg.ack().await {
+                            warn!(error = %e, "Failed to acknowledge NATS message");
+                        }
+                    });
+                }
+                Err(e) => {
+                    error!(error = %e, "Error receiving message from NATS");
+                    return Err(e.into());
+                }
+            }
+        }
+    }
+}
+
+fn base58_to_hex(base58: &str) -> Result<String, anyhow::Error> {
+    let bytes = bs58::decode(base58).into_vec()?;
+    Ok(format!("0x{}", hex::encode(bytes)))
+}
+
+async fn connect_and_handle_nats(config: &NatsConfig, clients: Clients) -> Result<()> {
+    let nats_client = async_nats::connect(&config.url).await?;
+    let jetstream = setup_jetstream(&nats_client).await?;
+
+    info!("Connected to NATS server");
+
+    handle_nats_messages(jetstream, clients).await?;
+
+    Ok(())
+}

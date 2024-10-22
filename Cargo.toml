@@ -1,0 +1,42 @@
+[package]
+name = "pyth-stream"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "pyth_stream"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pyth-reader"
+path = "src/bin/pyth_reader.rs"
+
+[[bin]]
+name = "websocket-server"
+path = "src/bin/websocket_server.rs"
+
+[dependencies]
+async-nats = "0.37.0"
+anyhow = "1.0.89"
+bigdecimal = "0.4.0"
+bs58 = "0.5.1"
+clap = { version = "4.3", features = ["derive", "env"] }
+config = "0.14"
+envy = "0.4"
+futures = "0.3"
+hex = "0.4.3"
+pyth-sdk-solana = "0.10.2"
+serde = { version = "1.0.210", features = ["derive"] }
+serde_json = "1.0.128"
+solana-account-decoder = "2.0.13"
+solana-client = "2.0.13"
+solana-sdk = "2.0.13"
+tokio = { version = "1.40.0", features = ["full"] }
+tokio-stream = "0.1.16"
+tokio-tungstenite = "0.24.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = { version = "2.3", features = ["serde"] }
+
+[patch.crates-io]
+curve25519-dalek = { git = "https://github.com/anza-xyz/curve25519-dalek.git", rev = "b500cdc2a920cd5bff9e2dd974d7b97349d61464" }
