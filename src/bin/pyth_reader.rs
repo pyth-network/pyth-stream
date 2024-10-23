@@ -43,6 +43,7 @@ struct PriceInfo {
     conf: String,
     expo: i32,
     publish_time: i64,
+    slot: u64, // Add this field
 }
 
 // Add this struct to deserialize the configuration
@@ -149,12 +150,14 @@ async fn fetch_price_updates(jetstream: jetstream::Context, config: &AppConfig) 
                         conf: price_account.agg.conf.to_string(),
                         expo: price_account.expo,
                         publish_time: price_account.timestamp,
+                        slot: update.context.slot, // Add this field
                     },
                     ema_price: PriceInfo {
                         price: price_account.ema_price.val.to_string(),
                         conf: price_account.ema_conf.val.to_string(),
                         expo: price_account.expo,
                         publish_time: price_account.timestamp,
+                        slot: update.context.slot, // Add this field
                     },
                 },
             };
@@ -164,7 +167,7 @@ async fn fetch_price_updates(jetstream: jetstream::Context, config: &AppConfig) 
             // Create a unique message ID
             let message_id = format!(
                 "{}:{}",
-                price_update.price_feed.id, price_update.price_feed.price.publish_time
+                price_update.price_feed.id, price_update.price_feed.price.slot
             );
 
             // Create headers with the Nats-Msg-Id

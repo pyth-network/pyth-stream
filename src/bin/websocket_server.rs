@@ -263,6 +263,7 @@ struct PriceInfo {
     conf: String,
     expo: i32,
     publish_time: i64,
+    slot: u64, // Add this field
 }
 
 async fn handle_nats_messages(jetstream: jetstream::Context, clients: Clients) -> Result<()> {
@@ -309,7 +310,10 @@ async fn handle_nats_messages(jetstream: jetstream::Context, clients: Clients) -
                     };
                     price_update.price_feed.id = hex_id.clone();
 
-                    debug!("Parsed price update for feed ID: {}", hex_id);
+                    debug!(
+                        "Parsed price update for feed ID: {} at slot: {}",
+                        hex_id, price_update.price_feed.price.slot
+                    );
 
                     let clients = clients.lock().await;
                     debug!("Number of connected clients: {}", clients.len());
@@ -320,7 +324,10 @@ async fn handle_nats_messages(jetstream: jetstream::Context, clients: Clients) -
                             if let Err(e) = sender.send(Message::Text(update_json)) {
                                 warn!(client_addr = %client_addr, error = %e, "Failed to send price update to client");
                             } else {
-                                debug!("Successfully sent update to client: {}", client_addr);
+                                debug!(
+                                    "Successfully sent update to client: {} for slot: {}",
+                                    client_addr, price_update.price_feed.price.slot
+                                );
                             }
                         } else {
                             debug!(
