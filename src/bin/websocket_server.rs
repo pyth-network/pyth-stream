@@ -217,7 +217,10 @@ async fn handle_client_message(addr: &str, text: &str, clients: &Clients) -> Res
 async fn handle_subscribe(addr: &str, ids: Vec<String>, clients: &Clients) -> ServerResponse {
     let mut clients = clients.lock().await;
     if let Some((subscriptions, _)) = clients.get_mut(addr) {
-        for hex_id in ids {
+        for mut hex_id in ids {
+            if !hex_id.starts_with("0x") {
+                hex_id = format!("0x{}", hex_id);
+            }
             subscriptions.insert(hex_id.clone());
             debug!("Client {} subscribed to feed ID: {}", addr, hex_id);
         }
