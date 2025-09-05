@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use async_nats::jetstream::{self, consumer};
+use async_nats::Client;
 use clap::Parser;
 use config::Config;
 use futures::{SinkExt, StreamExt};
@@ -27,10 +28,14 @@ use tracing_subscriber::{fmt, EnvFilter};
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 enum ClientMessage {
-    #[serde(rename = "subscribe")]
-    Subscribe { ids: Vec<String> },
-    #[serde(rename = "unsubscribe")]
-    Unsubscribe { ids: Vec<String> },
+    #[serde(rename = "subscribe_price")]
+    SubscribePrice { ids: Vec<String> },
+    #[serde(rename = "unsubscribe_price")]
+    UnsubscribePrice { ids: Vec<String> },
+    #[serde(rename = "subscribe_publisher")]
+    SubscribePublisher { ids: Vec<String> },
+    #[serde(rename = "unsubscribe_publisher")]
+    UnsubscribePublisher { ids: Vec<String> },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -68,8 +73,16 @@ struct Args {
     #[arg(short, long, env = "WEBSOCKET_SERVER_CONFIG_FILE", value_name = "FILE")]
     config: Option<PathBuf>,
 }
+#[derive(Debug)]
+struct ClientData {
+    price_subscriptions: HashSet<String>,
+    publisher_subscriptions: HashSet<String>,
+    sender: mpsc::UnboundedSender<Message>,
+}
 
-type Clients = Arc<Mutex<HashMap<String, (HashSet<String>, mpsc::UnboundedSender<Message>)>>>;
+type Clients = Arc<Mutex<HashMap<String, ClientData>>>;
+
+// type Clients = Arc<Mutex<HashMap<String, (HashSet<String>, mpsc::UnboundedSender<Message>)>>>;
 
 static NATS_CONNECTED: AtomicBool = AtomicBool::new(false);
 static WS_LISTENER_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -155,7 +168,14 @@ async fn handle_connection(stream: TcpStream, clients: Clients) -> Result<()> {
 
     {
         let mut clients = clients.lock().await;
-        clients.insert(addr.to_string(), (HashSet::new(), tx));
+        clients.insert(
+            addr.to_string(),
+            ClientData {
+                price_subscriptions: HashSet::new(),
+                publisher_subscriptions: HashSet::new(),
+                sender: tx,
+            },
+        );
     }
 
     let clients_clone = clients.clone();
@@ -175,10 +195,10 @@ async fn handle_connection(stream: TcpStream, clients: Clients) -> Result<()> {
         match msg {
             Ok(msg) => {
                 if let Message::Text(text) = msg {
-                    debug!("Received message from client {}: {}", addr, text);
+                    info!("Received message from client {}: {}", addr, text);
                     if let Err(e) = handle_client_message(&addr.to_string(), &text, &clients).await
                     {
-                        error!("Error handling client message: {}", e);
+                        error!("Error handling client message: {}, content: {}", e, text);
                         break;
                     }
                 }
@@ -200,29 +220,39 @@ async fn handle_client_message(addr: &str, text: &str, clients: &Clients) -> Res
     let client_msg: ClientMessage = serde_json::from_str(text)?;
 
     let response = match client_msg {
-        ClientMessage::Subscribe { ids, .. } => handle_subscribe(addr, ids, clients).await,
-        ClientMessage::Unsubscribe { ids } => handle_unsubscribe(addr, ids, clients).await,
+        ClientMessage::SubscribePrice { ids, .. } => {
+            handle_subscribe_price(addr, ids, clients).await
+        }
+        ClientMessage::UnsubscribePrice { ids } => {
+            handle_unsubscribe_price(addr, ids, clients).await
+        }
+        ClientMessage::SubscribePublisher { ids } => {
+            handle_subscribe_publisher(addr, ids, clients).await
+        }
+        ClientMessage::UnsubscribePublisher { ids } => {
+            handle_unsubscribe_publisher(addr, ids, clients).await
+        }
     };
 
     let response_json = serde_json::to_string(&response)?;
     let clients = clients.lock().await;
-    if let Some((_, sender)) = clients.get(addr) {
-        if let Err(e) = sender.send(Message::Text(response_json)) {
+    if let Some(client_data) = clients.get(addr) {
+        if let Err(e) = client_data.sender.send(Message::Text(response_json)) {
             error!("Channel send error: {}", e);
         }
     }
     Ok(())
 }
 
-async fn handle_subscribe(addr: &str, ids: Vec<String>, clients: &Clients) -> ServerResponse {
+async fn handle_subscribe_price(addr: &str, ids: Vec<String>, clients: &Clients) -> ServerResponse {
     let mut clients = clients.lock().await;
-    if let Some((subscriptions, _)) = clients.get_mut(addr) {
+    if let Some(client_data) = clients.get_mut(addr) {
         for mut hex_id in ids {
             if !hex_id.starts_with("0x") {
                 hex_id = format!("0x{}", hex_id);
             }
-            subscriptions.insert(hex_id.clone());
-            debug!("Client {} subscribed to feed ID: {}", addr, hex_id);
+            client_data.price_subscriptions.insert(hex_id.clone());
+            info!("Client {} subscribed to feed ID: {}", addr, hex_id);
         }
     } else {
         warn!("Client {} not found in clients map", addr);
@@ -233,11 +263,54 @@ async fn handle_subscribe(addr: &str, ids: Vec<String>, clients: &Clients) -> Se
     }
 }
 
-async fn handle_unsubscribe(addr: &str, ids: Vec<String>, clients: &Clients) -> ServerResponse {
+async fn handle_unsubscribe_price(
+    addr: &str,
+    ids: Vec<String>,
+    clients: &Clients,
+) -> ServerResponse {
     let mut clients = clients.lock().await;
-    if let Some((subscriptions, _)) = clients.get_mut(addr) {
+    if let Some(client_data) = clients.get_mut(addr) {
         for id in ids {
-            subscriptions.remove(&id);
+            client_data.price_subscriptions.remove(&id);
+        }
+    }
+    ServerResponse {
+        message_type: "response".to_string(),
+        status: "success".to_string(),
+    }
+}
+
+async fn handle_subscribe_publisher(
+    addr: &str,
+    ids: Vec<String>,
+    clients: &Clients,
+) -> ServerResponse {
+    let mut clients = clients.lock().await;
+    if let Some(client_data) = clients.get_mut(addr) {
+        for publisher_id in ids {
+            client_data
+                .publisher_subscriptions
+                .insert(publisher_id.clone());
+            info!("Client {} subscribed to publisher: {}", addr, publisher_id);
+        }
+    } else {
+        warn!("Client {} not found in clients map", addr);
+    }
+    ServerResponse {
+        message_type: "response".to_string(),
+        status: "success".to_string(),
+    }
+}
+
+async fn handle_unsubscribe_publisher(
+    addr: &str,
+    ids: Vec<String>,
+    clients: &Clients,
+) -> ServerResponse {
+    let mut clients = clients.lock().await;
+    if let Some(client_data) = clients.get_mut(addr) {
+        for id in ids {
+            client_data.publisher_subscriptions.remove(&id);
         }
     }
     ServerResponse {
@@ -251,6 +324,15 @@ struct PriceUpdate {
     #[serde(rename = "type")]
     update_type: String,
     price_feed: PriceFeed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PublisherPriceUpdate {
+    #[serde(rename = "type")]
+    update_type: String,
+    publisher: String,
+    feed_id: String,
+    price_info: PriceInfo,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -269,7 +351,78 @@ struct PriceInfo {
     slot: u64, // Add this field
 }
 
-async fn handle_nats_messages(jetstream: jetstream::Context, clients: Clients) -> Result<()> {
+async fn handle_nats_publisher_updates_messages(
+    jetstream: &jetstream::Context,
+    clients: &Clients,
+) -> Result<()> {
+    let stream_name = "PYTH_PUBLISHER_UPDATES";
+
+    let consumer_config = consumer::pull::Config {
+        deliver_policy: consumer::DeliverPolicy::All,
+        ack_policy: consumer::AckPolicy::None,
+        ..Default::default()
+    };
+
+    let consumer = jetstream
+        .create_consumer_on_stream(consumer_config, stream_name)
+        .await
+        .context("Failed to create NATS consumer")?;
+
+    info!(stream = %stream_name, "Started handling NATS publisher updates messages");
+
+    loop {
+        let mut messages = consumer
+            .messages()
+            .await
+            .context("Failed to get messages from NATS consumer")?;
+
+        while let Some(msg) = messages.next().await {
+            match msg {
+                Ok(msg) => {
+                    debug!("Received NATS message {:?}", msg.payload);
+                    let mut publisher_price_update: PublisherPriceUpdate =
+                        match serde_json::from_slice(&msg.payload) {
+                            Ok(update) => update,
+                            Err(e) => {
+                                warn!(error = %e, "Failed to parse publisher price update");
+                                continue;
+                            }
+                        };
+                    let clients = clients.lock().await;
+
+                    for (client_addr, client_data) in clients.iter() {
+                        info!(
+                            "Number of connected clients: {:#?}, {:#?}",
+                            client_data.publisher_subscriptions, publisher_price_update,
+                        );
+                        if client_data
+                            .publisher_subscriptions
+                            .contains(&publisher_price_update.publisher)
+                        {
+                            info!("Sending update to client: {}", client_addr);
+                            let update_json =
+                                serde_json::to_string(&publisher_price_update).unwrap();
+                            if let Err(e) = client_data.sender.send(Message::Text(update_json)) {
+                                warn!(client_addr = %client_addr, error = %e, "Failed to send publisher price update to client");
+                            } else {
+                                info!(client_addr = %client_addr, "Successfully sent publisher price update to client");
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    error!(error = %e, "Error receiving message from NATS");
+                    return Err(e.into());
+                }
+            }
+        }
+    }
+}
+
+async fn handle_nats_price_updates_messages(
+    jetstream: &jetstream::Context,
+    clients: &Clients,
+) -> Result<()> {
     let stream_name = "PYTH_PRICE_UPDATES";
 
     let consumer_config = consumer::pull::Config {
@@ -283,7 +436,7 @@ async fn handle_nats_messages(jetstream: jetstream::Context, clients: Clients) -
         .await
         .context("Failed to create NATS consumer")?;
 
-    info!(stream = %stream_name, "Started handling NATS messages");
+    info!(stream = %stream_name, "Started handling NATS price updates messages");
 
     loop {
         let mut messages = consumer
@@ -320,11 +473,11 @@ async fn handle_nats_messages(jetstream: jetstream::Context, clients: Clients) -
 
                     let clients = clients.lock().await;
                     debug!("Number of connected clients: {}", clients.len());
-                    for (client_addr, (subscriptions, sender)) in clients.iter() {
-                        if subscriptions.contains(&hex_id) {
+                    for (client_addr, client_data) in clients.iter() {
+                        if client_data.price_subscriptions.contains(&hex_id) {
                             debug!("Sending update to client: {}", client_addr);
                             let update_json = serde_json::to_string(&price_update).unwrap();
-                            if let Err(e) = sender.send(Message::Text(update_json)) {
+                            if let Err(e) = client_data.sender.send(Message::Text(update_json)) {
                                 warn!(client_addr = %client_addr, error = %e, "Failed to send price update to client");
                             } else {
                                 debug!(
@@ -362,7 +515,8 @@ async fn connect_and_handle_nats(config: &NatsConfig, clients: Clients) -> Resul
     NATS_CONNECTED.store(true, Ordering::SeqCst);
     info!("Connected to NATS server");
 
-    handle_nats_messages(jetstream, clients).await?;
+    // handle_nats_price_updates_messages(&jetstream, &clients).await?;
+    handle_nats_publisher_updates_messages(&jetstream, &clients).await?;
 
     NATS_CONNECTED.store(false, Ordering::SeqCst);
     Ok(())
