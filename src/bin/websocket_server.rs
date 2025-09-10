@@ -11,6 +11,7 @@ use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use pyth_stream::utils::setup_jetstream;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::clone::Clone;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -328,11 +329,10 @@ struct PriceUpdate {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PublisherPriceUpdate {
-    #[serde(rename = "type")]
-    update_type: String,
     publisher: String,
     feed_id: String,
-    price_info: PriceInfo,
+    slot: u64,
+    price: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -379,34 +379,78 @@ async fn handle_nats_publisher_updates_messages(
         while let Some(msg) = messages.next().await {
             match msg {
                 Ok(msg) => {
-                    debug!("Received NATS message {:?}", msg.payload);
-                    let mut publisher_price_update: PublisherPriceUpdate =
+                    let updates: Vec<PublisherPriceUpdate> =
                         match serde_json::from_slice(&msg.payload) {
-                            Ok(update) => update,
+                            Ok(u) => u,
                             Err(e) => {
-                                warn!(error = %e, "Failed to parse publisher price update");
+                                warn!(error = %e, "Failed to parse publisher price update batch");
                                 continue;
                             }
                         };
-                    let clients = clients.lock().await;
+                    debug!("Parsed {} publisher updates in batch", updates.len());
+                    // Build per-client payloads while holding the lock,
+                    // but DO NOT send while holding it.
+                    let mut to_send: Vec<(String, mpsc::UnboundedSender<Message>, String)> =
+                        Vec::new();
+                    {
+                        let clients = clients.lock().await;
 
-                    for (client_addr, client_data) in clients.iter() {
-                        info!(
-                            "Number of connected clients: {:#?}, {:#?}",
-                            client_data.publisher_subscriptions, publisher_price_update,
-                        );
-                        if client_data
-                            .publisher_subscriptions
-                            .contains(&publisher_price_update.publisher)
-                        {
-                            info!("Sending update to client: {}", client_addr);
-                            let update_json =
-                                serde_json::to_string(&publisher_price_update).unwrap();
-                            if let Err(e) = client_data.sender.send(Message::Text(update_json)) {
-                                warn!(client_addr = %client_addr, error = %e, "Failed to send publisher price update to client");
-                            } else {
-                                info!(client_addr = %client_addr, "Successfully sent publisher price update to client");
+                        for (client_addr, client_data) in clients.iter() {
+                            // Filter only updates the client cares about
+                            let filtered: Vec<_> = updates
+                                .iter()
+                                .filter(|u| {
+                                    client_data.publisher_subscriptions.contains(&u.publisher)
+                                })
+                                .map(|u| {
+                                    if u.feed_id == "7jAVut34sgRj6erznsYvLYvjc9GJwXTpN88ThZSDJ65G" {
+                                        info!("publisher_price_update: {:#?}", u);
+                                    }
+                                    json!({
+                                        "publisher": u.publisher,
+                                        "feed_id": u.feed_id,
+                                        "slot": u.slot,
+                                        "price": u.price,
+                                    })
+                                })
+                                .collect();
+                            if filtered.is_empty() {
+                                continue;
                             }
+
+                            info!(
+                                "Preparing batch for client {} ({} updates, subs={:?})",
+                                client_addr,
+                                filtered.len(),
+                                client_data.publisher_subscriptions
+                            );
+
+                            let batch_json = serde_json::to_string(&json!({
+                                "type": "publisher_price_update",
+                                "updates": filtered
+                            }))
+                            .unwrap();
+
+                            // Clone the sender so we can drop the lock before sending
+                            to_send.push((
+                                client_addr.clone(),
+                                client_data.sender.clone(),
+                                batch_json,
+                            ));
+                        }
+                    } // lock dropped here
+
+                    // Now send the prepared batches
+                    for (client_addr, sender, batch_json) in to_send {
+                        info!(
+                            "Sending {}-byte batch to client {}",
+                            batch_json.len(),
+                            client_addr
+                        );
+                        if let Err(e) = sender.send(Message::Text(batch_json)) {
+                            warn!(client_addr = %client_addr, error = %e, "Failed to send publisher batch");
+                        } else {
+                            info!(client_addr = %client_addr, "Successfully sent publisher batch");
                         }
                     }
                 }

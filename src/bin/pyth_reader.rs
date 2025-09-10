@@ -13,17 +13,19 @@ use solana_metrics::datapoint_info;
 use solana_sdk::account::Account;
 use solana_sdk::commitment_config::CommitmentConfig;
 use solana_sdk::pubkey::Pubkey;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Instant;
+use tokio::sync::Mutex;
 use tokio::task;
 use tokio::time::Duration;
 use tokio_stream::StreamExt;
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::{fmt, EnvFilter};
 use url::Url;
-
 #[derive(Debug, Serialize, Deserialize)]
 struct PriceUpdate {
     #[serde(rename = "type")]
@@ -33,12 +35,14 @@ struct PriceUpdate {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PublisherPriceUpdate {
-    #[serde(rename = "type")]
-    update_type: String,
     publisher: String,
     feed_id: String,
-    price_info: PriceInfo,
+    slot: u64, // Add this field
+    price: String,
 }
+
+type PublisherKey = (String, String); // (feed_id, publisher)
+type PublisherBuffer = Arc<Mutex<HashMap<PublisherKey, PublisherPriceUpdate>>>;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PriceFeed {
@@ -99,6 +103,7 @@ struct Args {
 
 async fn fetch_price_updates(jetstream: jetstream::Context, config: &AppConfig) -> Result<()> {
     info!("Starting Pyth reader");
+    let publisher_buffer: PublisherBuffer = Arc::new(Mutex::new(HashMap::new()));
     let client = PubsubClient::new(config.pyth.websocket_addr.as_str()).await?;
     info!(
         "Connected to Pyth WebSocket at {}",
@@ -123,6 +128,47 @@ async fn fetch_price_updates(jetstream: jetstream::Context, config: &AppConfig) 
     let mut update_count = 0;
     let mut unique_price_feeds = HashSet::new();
     let mut last_report_time = Instant::now();
+    let jetstream_clone = jetstream.clone();
+    let buffer_clone = publisher_buffer.clone();
+    let mut msg_id_counter = 0;
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            interval.tick().await;
+
+            let updates: Vec<PublisherPriceUpdate> = {
+                let mut buf = buffer_clone.lock().await;
+                if buf.is_empty() {
+                    continue;
+                }
+                buf.drain().map(|(_, v)| v).collect()
+            }; // <- lock released here
+
+            // Serialize as JSON array
+            let body = match serde_json::to_string(&updates) {
+                Ok(b) => b,
+                Err(e) => {
+                    warn!("Failed to serialize batch of publisher updates: {}", e);
+                    continue;
+                }
+            };
+
+            // Use a random ID as Nats-Msg-Id for the batch
+            let msg_id = format!("publisher_batch:{}", msg_id_counter);
+            msg_id_counter += 1;
+            let mut headers = HeaderMap::new();
+            headers.insert("Nats-Msg-Id", msg_id.as_str());
+            info!("body: {:#?},msg_id: {}", body.len(), msg_id);
+            if let Err(e) = jetstream_clone
+                .publish_with_headers("pyth.publisher.updates", headers, body.into())
+                .await
+            {
+                warn!("Failed to publish batch publisher updates: {}", e);
+            } else {
+                debug!("Published {} publisher updates in a batch", updates.len());
+            }
+        }
+    });
 
     while let Some(update) = notif.next().await {
         debug!("Received price update");
@@ -133,6 +179,7 @@ async fn fetch_price_updates(jetstream: jetstream::Context, config: &AppConfig) 
                 continue;
             }
         };
+
         let price_account: PythnetPriceAccount = match load_price_account(&account.data) {
             Ok(pyth_account) => *pyth_account,
             Err(_) => {
@@ -140,6 +187,7 @@ async fn fetch_price_updates(jetstream: jetstream::Context, config: &AppConfig) 
                 continue;
             }
         };
+
         // info!(
         //     "Price Account: {:#?}, account: {:#?} \n\n",
         //     price_account, account
@@ -207,7 +255,6 @@ async fn fetch_price_updates(jetstream: jetstream::Context, config: &AppConfig) 
             });
 
             for component in price_account.comp {
-                let jetstream_clone = jetstream.clone();
                 let publisher = component.publisher.to_string();
                 let publisher_price_update_message_id = format!(
                     "{}:{}:{}",
@@ -219,37 +266,19 @@ async fn fetch_price_updates(jetstream: jetstream::Context, config: &AppConfig) 
                     .insert("Nats-Msg-Id", publisher_price_update_message_id.as_str());
 
                 let publisher_price_update = PublisherPriceUpdate {
-                    update_type: "publisher_price_update".to_string(),
-                    feed_id: price_account.prod.to_string(),
-                    publisher: publisher,
-                    price_info: PriceInfo {
-                        price: price_account.agg.price.to_string(),
-                        conf: price_account.agg.conf.to_string(),
-                        expo: price_account.expo,
-                        publish_time: price_account.timestamp,
-                        slot: update.context.slot, // Add this field
-                    },
+                    feed_id: update.value.pubkey.to_string(),
+                    publisher: publisher.clone(),
+                    price: price_account.agg.price.to_string(),
+                    slot: update.context.slot, // Add this field
                 };
-                info!("Publisher price update: {:?}", publisher_price_update);
-                let publisher_price_update_message =
-                    serde_json::to_string(&publisher_price_update)?;
-
-                task::spawn(async move {
-                    match jetstream_clone
-                        .publish_with_headers(
-                            "pyth.publisher.updates",
-                            publisher_price_updates,
-                            publisher_price_update_message.into(),
-                        )
-                        .await
-                    {
-                        Ok(_) => debug!(
-                            "Published publisher price update to JetStream with ID: {}",
-                            publisher_price_update_message_id
-                        ),
-                        Err(e) => warn!("Failed to publish price update to JetStream: {}", e),
-                    }
-                });
+                if publisher_price_update.feed_id == "7jAVut34sgRj6erznsYvLYvjc9GJwXTpN88ThZSDJ65G"
+                    && publisher == "6DNocjFJjocPLZnKBZyEJAC5o2QaiT5Mx8AkphfxDm5i"
+                {
+                    info!("publisher_price_update: {:#?}", publisher_price_update);
+                }
+                let key = (publisher_price_update.feed_id.clone(), publisher);
+                let mut buf = publisher_buffer.lock().await;
+                buf.insert(key, publisher_price_update);
             }
             update_count += 1;
             unique_price_feeds.insert(price_account.prod);
