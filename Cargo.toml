@@ -19,6 +19,7 @@ path = "src/bin/websocket_server.rs"
 async-nats = "0.37.0"
 anyhow = "1.0.89"
 bigdecimal = "0.4.0"
+bincode = "2.0.1"
 bs58 = "0.5.1"
 clap = { version = "4.3", features = ["derive", "env"] }
 config = "0.14"

@@ -37,7 +37,7 @@ struct PriceUpdate {
     price_feed: PriceFeed,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, bincode::Encode, bincode::Decode)]
 struct PublisherPriceUpdate {
     publisher: String,
     feed_id: String,
@@ -46,7 +46,7 @@ struct PublisherPriceUpdate {
 }
 
 type PublisherKey = (String, String); // (feed_id, publisher)
-type PublisherBuffer = Arc<Mutex<HashMap<PublisherKey, PublisherPriceUpdate>>>;
+type PublisherBuffer = HashMap<PublisherKey, PublisherPriceUpdate>;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PriceFeed {
@@ -189,7 +189,7 @@ async fn publish_price_updates(
 async fn process_publisher_price_updates(
     price_account: PythnetPriceAccount,
     update: &Response<RpcKeyedAccount>,
-    publisher_buffer: PublisherBuffer,
+    publisher_buffer: &mut PublisherBuffer,
 ) {
     for component in price_account.comp {
         if component.publisher != Pubkey::default() {
@@ -204,15 +204,14 @@ async fn process_publisher_price_updates(
                 publisher_price_update.feed_id.clone(),
                 publisher_price_update.publisher.clone(),
             );
-            let mut buf = publisher_buffer.lock().await;
-            buf.insert(key, publisher_price_update);
+            publisher_buffer.insert(key, publisher_price_update);
         }
     }
 }
 
 async fn fetch_price_updates(jetstream: jetstream::Context, config: &AppConfig) -> Result<()> {
     info!("Starting Pyth reader");
-    let publisher_buffer: PublisherBuffer = Arc::new(Mutex::new(HashMap::new()));
+    let mut publisher_buffer: PublisherBuffer = HashMap::new();
     let client = PubsubClient::new(config.pyth.websocket_addr.as_str()).await?;
     info!(
         "Connected to Pyth WebSocket at {}",
@@ -236,119 +235,121 @@ async fn fetch_price_updates(jetstream: jetstream::Context, config: &AppConfig) 
 
     let update_count = Arc::new(AtomicUsize::new(0));
     let duration_count = Arc::new(AtomicUsize::new(0));
-    let unique_price_feeds = Arc::new(Mutex::new(HashSet::<Pubkey>::new()));
     let jetstream_clone = jetstream.clone();
-    let buffer_clone = publisher_buffer.clone();
     let mut msg_id_counter = 0;
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(100));
-        loop {
-            interval.tick().await;
-
-            let updates: Vec<PublisherPriceUpdate> = {
-                let mut buf = buffer_clone.lock().await;
-                if buf.is_empty() {
-                    continue;
-                }
-                buf.drain().map(|(_, v)| v).collect()
-            }; // <- lock released here
-
-            // Serialize as JSON array
-            let body = match serde_json::to_string(&updates) {
-                Ok(b) => b,
-                Err(e) => {
-                    warn!("Failed to serialize batch of publisher updates: {}", e);
-                    continue;
-                }
-            };
-
-            // Use a random ID as Nats-Msg-Id for the batch
-            let msg_id = format!("publisher_batch:{}", msg_id_counter);
-            msg_id_counter += 1;
-            let mut headers = HeaderMap::new();
-            headers.insert("Nats-Msg-Id", msg_id.as_str());
-            if let Err(e) = jetstream_clone
-                .publish_with_headers("pyth.publisher.updates", headers, body.into())
-                .await
-            {
-                warn!("Failed to publish batch publisher updates: {}", e);
-            } else {
-                debug!("Published {} publisher updates in a batch", updates.len());
-            }
-        }
-    });
 
     let update_count_clone = update_count.clone();
     let duration_count_clone = duration_count.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            info!(
-                "Total duration: {:?}, Update Count: {:?}",
-                duration_count_clone.load(Ordering::Relaxed) as u128,
-                update_count_clone.load(Ordering::Relaxed),
-            );
-            if update_count_clone.load(Ordering::Relaxed) > 0 {
-                info!(
-                    "Average duration: {:?}",
-                    duration_count_clone.load(Ordering::Relaxed) as u128
-                        / update_count_clone.load(Ordering::Relaxed) as u128
-                );
+    // tokio::spawn(async move {
+    //     loop {
+    //         tokio::time::sleep(Duration::from_secs(1)).await;
+    //         info!(
+    //             "Total duration: {:?}, Update Count: {:?}",
+    //             duration_count_clone.load(Ordering::Relaxed) as u128,
+    //             update_count_clone.load(Ordering::Relaxed),
+    //         );
+    //         if update_count_clone.load(Ordering::Relaxed) > 0 {
+    //             info!(
+    //                 "Average duration: {:?}",
+    //                 duration_count_clone.load(Ordering::Relaxed) as u128
+    //                     / update_count_clone.load(Ordering::Relaxed) as u128
+    //             );
+    //         }
+    //         duration_count_clone.store(0, Ordering::Relaxed);
+    //         update_count_clone.store(0, Ordering::Relaxed);
+    //     }
+    // });
+
+    let mut interval = tokio::time::interval(Duration::from_millis(100));
+    let mut last_seen_slot = 0;
+
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                let instant = Instant::now();
+
+                let updates: Vec<PublisherPriceUpdate> = {
+                    if publisher_buffer.is_empty() {
+                        continue;
+                    }
+                    publisher_buffer.drain().map(|(_, v)| v).collect()
+                };
+                info!("Drained publisher buffer, size: {}, elapsed time: {:?}", updates.len(), instant.elapsed());
+
+                // Serialize as JSON array
+                let body: Vec<u8> = bincode::encode_to_vec(&updates, bincode::config::standard()).unwrap();
+
+                info!("Serialized publisher updates, size: {}, elapsed time: {:?}", body.len(), instant.elapsed());
+
+                // Use a random ID as Nats-Msg-Id for the batch
+                let msg_id = format!("publisher_batch:{}", msg_id_counter);
+                msg_id_counter += 1;
+                let mut headers = HeaderMap::new();
+                headers.insert("Nats-Msg-Id", msg_id.as_str());
+                info!("Publishing {} publisher updates in a batch, total size {}, elapsed time: {:?}", updates.len(), body.len(), instant.elapsed());
+                if let Err(e) = jetstream_clone
+                    .publish_with_headers("pyth.publisher.updates", headers, body.into())
+                    .await
+                {
+                    warn!("Failed to publish batch publisher updates: {}", e);
+                } else {
+                    debug!("Published {} publisher updates in a batch", updates.len());
+                }
+
+                info!("Time taken to process publisher updates: {:?}", instant.elapsed());
             }
-            duration_count_clone.store(0, Ordering::Relaxed);
-            update_count_clone.store(0, Ordering::Relaxed);
-        }
-    });
+            maybe_update = notif.next() => {
+                let update = match maybe_update {
+                    None => {
+                        let error_msg = "Pythnet network listener stream ended unexpectedly";
+                        error!("{}", error_msg);
+                        return Err(anyhow::anyhow!(error_msg));
+                    },
+                    Some(update) => update
+                };
 
-    while let Some(update) = notif.next().await {
-        let start_time = Instant::now();
+                let start_time = Instant::now();
+                debug!("Received price update");
+                let price_account: PythnetPriceAccount = match get_price_account_from_update(&update) {
+                    Ok(account) => account,
+                    _none => {
+                        warn!("Failed to decode account from update");
+                        continue;
+                    }
+                };
 
-        debug!("Received price update");
-        let price_account: PythnetPriceAccount = match get_price_account_from_update(&update) {
-            Ok(account) => account,
-            _none => {
-                warn!("Failed to decode account from update");
-                continue;
+                // We want to send price updates whenever the aggregate changes but sometimes the accounts can change without the aggregate changing
+                if price_account.agg.status == PriceStatus::Trading
+                    && (update.context.slot - price_account.agg.pub_slot)
+                        <= config.price_update.max_slot_difference
+                {
+                    debug!(
+                        "Processing valid price update for product: {:?}",
+                        price_account.prod
+                    );
+
+                    let jetstream_clone = jetstream.clone();
+                    let update_count_clone = update_count.clone();
+                    let duration_count_clone = duration_count.clone();
+                    publish_price_updates(jetstream_clone, price_account, &update).await;
+                    process_publisher_price_updates(price_account, &update, &mut publisher_buffer).await;
+
+                    let end_time = Instant::now();
+                    let duration = end_time.duration_since(start_time);
+                    update_count_clone.fetch_add(1, Ordering::Relaxed);
+                    duration_count_clone.fetch_add(duration.as_millis() as usize, Ordering::Relaxed);
+                    if update.context.slot > last_seen_slot {
+                        last_seen_slot = update.context.slot;
+                        info!("Processing price update, slot: {}", update.context.slot);
+                    }
+                } else {
+                    debug!("Skipping price update due to invalid status or slot difference");
+                }
             }
-        };
-
-        // We want to send price updates whenever the aggregate changes but sometimes the accounts can change without the aggregate changing
-        if price_account.agg.status == PriceStatus::Trading
-            && (update.context.slot - price_account.agg.pub_slot)
-                <= config.price_update.max_slot_difference
-        {
-            debug!(
-                "Processing valid price update for product: {:?}",
-                price_account.prod
-            );
-
-            let jetstream_clone = jetstream.clone();
-            let publisher_buffer_clone = publisher_buffer.clone();
-            let unique_price_feeds_clone = unique_price_feeds.clone();
-            let update_count_clone = update_count.clone();
-            let duration_count_clone = duration_count.clone();
-            task::spawn(async move {
-                publish_price_updates(jetstream_clone, price_account, &update).await;
-                process_publisher_price_updates(price_account, &update, publisher_buffer_clone)
-                    .await;
-
-                let mut feeds = unique_price_feeds_clone.lock().await;
-                feeds.insert(price_account.prod);
-                let end_time = Instant::now();
-                let duration = end_time.duration_since(start_time);
-                update_count_clone.fetch_add(1, Ordering::Relaxed);
-                duration_count_clone.fetch_add(duration.as_millis() as usize, Ordering::Relaxed);
-                info!("Processing price update, slot: {}", update.context.slot);
-            });
-        } else {
-            debug!("Skipping price update due to invalid status or slot difference");
         }
     }
 
     // If we exit the loop, it means the stream has ended
-    let error_msg = "Pythnet network listener stream ended unexpectedly";
-    error!("{}", error_msg);
-    Err(anyhow::anyhow!(error_msg))
 }
 
 fn load_config(args: &Args) -> Result<AppConfig> {
