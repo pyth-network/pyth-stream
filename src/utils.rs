@@ -9,7 +9,7 @@ pub async fn setup_jetstream(nats_client: &async_nats::Client) -> Result<jetstre
     let price_updates_stream_config = stream::Config {
         name: "PYTH_PRICE_UPDATES".to_string(),
         subjects: vec!["pyth.price.updates".to_string()],
-        max_bytes: 1024 * 1024 * 4000,
+        max_bytes: 1024 * 1024 * 40000,
         duplicate_window: Duration::from_secs(60),
         discard: stream::DiscardPolicy::Old,
         allow_direct: true,
@@ -20,7 +20,8 @@ pub async fn setup_jetstream(nats_client: &async_nats::Client) -> Result<jetstre
     let publisher_updates_stream_config = stream::Config {
         name: "PYTH_PUBLISHER_UPDATES".to_string(),
         subjects: vec!["pyth.publisher.updates".to_string()],
-        max_bytes: 1024 * 1024 * 4000,
+        max_bytes: 1024 * 1024 * 40000,
+        max_messages: 1000000,
         duplicate_window: Duration::from_secs(60),
         discard: stream::DiscardPolicy::Old,
         allow_direct: true,
