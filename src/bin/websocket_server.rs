@@ -327,7 +327,7 @@ struct PriceUpdate {
     price_feed: PriceFeed,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, bincode::Encode, bincode::Decode)]
 struct PublisherPriceUpdate {
     publisher: String,
     feed_id: String,
@@ -380,14 +380,15 @@ async fn handle_nats_publisher_updates_messages(
             match msg {
                 Ok(msg) => {
                     let updates: Vec<PublisherPriceUpdate> =
-                        match serde_json::from_slice(&msg.payload) {
-                            Ok(u) => u,
+                        match bincode::decode_from_slice(&msg.payload, bincode::config::standard())
+                        {
+                            Ok((updates, _)) => updates,
                             Err(e) => {
                                 warn!(error = %e, "Failed to parse publisher price update batch");
                                 continue;
                             }
                         };
-                    debug!("Parsed {} publisher updates in batch", updates.len());
+                    info!("Parsed {} publisher updates in batch", updates.len());
                     // Build per-client payloads while holding the lock,
                     // but DO NOT send while holding it.
                     let mut to_send: Vec<(String, mpsc::UnboundedSender<Message>, String)> =
@@ -403,9 +404,6 @@ async fn handle_nats_publisher_updates_messages(
                                     client_data.publisher_subscriptions.contains(&u.publisher)
                                 })
                                 .map(|u| {
-                                    if u.feed_id == "7jAVut34sgRj6erznsYvLYvjc9GJwXTpN88ThZSDJ65G" {
-                                        info!("publisher_price_update: {:#?}", u);
-                                    }
                                     json!({
                                         "publisher": u.publisher,
                                         "feed_id": u.feed_id,
@@ -438,7 +436,7 @@ async fn handle_nats_publisher_updates_messages(
                                 batch_json,
                             ));
                         }
-                    } // lock dropped here
+                    }
 
                     // Now send the prepared batches
                     for (client_addr, sender, batch_json) in to_send {
