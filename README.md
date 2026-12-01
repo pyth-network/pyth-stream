@@ -1,5 +1,9 @@
 # Pyth Stream
 
+**Deprecated**:​ This repository targets the retired Pythnet appchain; see the [Pyth Core upgrade](https://docs.pyth.network/pro/pyth-core-upgrade) for the current architecture
+
+---
+
 Pyth Stream is a real-time data streaming service that provides access to price data from the pythnet blockchain. It allows users to subscribe to price feeds over websocket and get the data pushed to them as it is published.
 
 ## Components
